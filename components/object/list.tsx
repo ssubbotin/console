@@ -62,6 +62,9 @@ import type { ColumnDef } from "@tanstack/react-table"
 import dayjs from "dayjs"
 import { saveAs } from "file-saver"
 import JSZip from "jszip"
+import { useAuth } from "@/contexts/auth-context"
+import { AwsV4Signer } from "@/lib/aws4fetch"
+import { configManager } from "@/lib/config"
 
 interface ObjectRow {
   Key: string
@@ -101,6 +104,7 @@ export function ObjectList({
   const addDeleteKeys = useAddDeleteKeys()
   const addDeleteFolder = useAddDeleteFolder()
   const tasks = useTasks()
+  const { credentials } = useAuth()
 
   const [searchTerm, setSearchTerm] = React.useState("")
   const [showDeleted, setShowDeleted] = useLocalStorage("object-list-show-deleted", false)
@@ -422,6 +426,52 @@ export function ObjectList({
     return base && key.startsWith(base) ? key.slice(base.length) : key
   }
 
+  // Building a ZIP of a large folder in the browser exhausts memory: every object plus
+  // the resulting archive is held as a Blob, and browsers cap a single Blob near 2 GiB.
+  // For a single selected folder, stream the archive from the server, which the browser
+  // saves straight to disk via the response's Content-Disposition header.
+  const downloadPrefixFromServer = async (prefixKey: string) => {
+    if (!credentials?.AccessKeyId || !credentials?.SecretAccessKey) {
+      message.error(t("Download Failed"))
+      return
+    }
+
+    const preparing = message.loading(t("Downloading files"), { duration: 0 })
+    try {
+      const config = await configManager.loadConfig()
+      const adminBase = config.api?.baseURL || `${config.serverHost}/rustfs/admin/v3`
+      const region = config.s3?.region || "us-east-1"
+      const url =
+        `${adminBase}/download-zip?bucket=${encodeURIComponent(bucket)}` +
+        `&prefix=${encodeURIComponent(prefixKey)}`
+
+      const signer = new AwsV4Signer({
+        method: "GET",
+        url,
+        accessKeyId: credentials.AccessKeyId,
+        secretAccessKey: credentials.SecretAccessKey,
+        sessionToken: credentials.SessionToken,
+        service: "s3",
+        region,
+        signQuery: true,
+      })
+      const signed = await signer.sign()
+
+      const link = document.createElement("a")
+      link.href = signed.url.toString()
+      link.rel = "noopener"
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+
+      message.success(t("Download ready"))
+    } catch (err) {
+      message.error((err as Error)?.message ?? t("Download Failed"))
+    } finally {
+      preparing.destroy()
+    }
+  }
+
   const downloadMultiple = async () => {
     if (!checkedKeys.length) {
       message.warning(t("Please select at least one item"))
@@ -431,6 +481,14 @@ export function ObjectList({
     const selectedRows = data.filter((item) => checkedKeys.includes(item.Key))
     if (!selectedRows.length) {
       message.warning(t("No files to download"))
+      return
+    }
+
+    // A single selected folder can be arbitrarily large; stream it from the server
+    // instead of zipping it in the browser. Mixed or multi-item selections (typically
+    // small, ad-hoc) keep using the in-browser JSZip path below.
+    if (selectedRows.length === 1 && selectedRows[0].type === "prefix") {
+      await downloadPrefixFromServer(selectedRows[0].Key)
       return
     }
 
